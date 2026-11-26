@@ -92,11 +92,128 @@ function Set-ToggleValue {
     }
 }
 
-function Get-DefaultEnabled {
+# ============================================================
+# Journal des etats d'origine (annulation des changements faits par l'app)
+# ============================================================
+# Avant de modifier un tweak pour la premiere fois, on memorise l'etat REEL de la machine.
+# "Annuler les changements" ne touche que les tweaks presents dans ce journal et les remet
+# exactement dans cet etat : un reglage jamais modifie par l'app n'est jamais touche.
+
+# Handlers qui reglent un parametre du plan d'alimentation : on memorise les valeurs brutes.
+$Script:PowerSettingHandlers = @{
+    UsbSelectiveSuspend = @('2a737441-1930-4402-8d77-b2bebba308a3', '48e6b7a6-50f5-4782-a5d4-53bb8f07e226')
+    CpuBoostAggressive  = @('54533251-82be-4824-96c1-47b60b740d00', 'be337238-0d82-4146-a960-4f3749d470c7')
+    CoreParkingDisable  = @('54533251-82be-4824-96c1-47b60b740d00', '0cc5b647-c1df-4637-891a-dec35c318583')
+}
+# Handlers qui changent le plan actif : on memorise aussi quel plan etait actif.
+$Script:PowerPlanHandlers = @('PowerPlanHighPerf', 'PowerPlanUltimate')
+# Handlers DNS : on memorise les serveurs fixes a la main (vide = DNS automatique).
+$Script:DnsHandlers = @('DnsFast', 'DnsGoogle', 'DnsQuad9')
+
+function Get-Originals {
+    $path = Get-StatePath 'originals'
+    $table = @{}
+    if (-not (Test-Path $path)) { return $table }
+    $raw = Get-EngineState 'originals'
+    # Un journal illisible ne doit pas etre ecrase en silence : on perdrait les etats d'origine.
+    if ($null -eq $raw) { throw "Journal des etats d'origine illisible : $path" }
+    foreach ($p in $raw.PSObject.Properties) { $table[$p.Name] = $p.Value }
+    return $table
+}
+
+function Save-Originals {
+    param([hashtable]$Table)
+    Save-EngineState 'originals' $Table
+}
+
+# Serveurs DNS saisis en dur sur une interface (vide si l'interface les recoit par DHCP).
+function Get-StaticDnsServers {
+    param([string]$InterfaceGuid)
+    $value = Get-RegValue -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$InterfaceGuid" -Name 'NameServer'
+    return @("$value" -split '[,\s]+' | Where-Object { $_ })
+}
+
+function Get-ToggleSnapshot {
     param($Entry)
-    if ($Entry.kind -eq 'handler') { return $false }
-    if ($null -eq $Entry.defaultValue) { return $false }
-    return ("$($Entry.defaultValue)" -eq "$($Entry.onValue)")
+    switch ($Entry.kind) {
+        'registry' {
+            $value = Get-RegValue -Path $Entry.path -Name $Entry.name
+            return [PSCustomObject][ordered]@{ existed = ($null -ne $value); value = $value }
+        }
+        'service' {
+            return [PSCustomObject][ordered]@{ startupType = (Get-ServiceStartupType -ServiceName $Entry.serviceName) }
+        }
+        'handler' {
+            if ($Script:PowerSettingHandlers.ContainsKey($Entry.handler)) {
+                $ids = $Script:PowerSettingHandlers[$Entry.handler]
+                $v = Get-PowerSettingIndexes -SubGroup $ids[0] -Setting $ids[1]
+                if ($v) { return [PSCustomObject][ordered]@{ scheme = (Get-ActiveSchemeGuid); ac = $v.Ac; dc = $v.Dc } }
+                return [PSCustomObject][ordered]@{ state = 'unknown' }
+            }
+            if ($Script:PowerPlanHandlers -contains $Entry.handler) {
+                return [PSCustomObject][ordered]@{ state = (Get-ToggleState -Entry $Entry); activeScheme = (Get-ActiveSchemeGuid) }
+            }
+            if ($Script:DnsHandlers -contains $Entry.handler) {
+                $list = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Sort-Object ifIndex | ForEach-Object {
+                    [PSCustomObject][ordered]@{ ifIndex = [int]$_.ifIndex; servers = @(Get-StaticDnsServers $_.InterfaceGuid) }
+                })
+                return [PSCustomObject][ordered]@{ adapters = $list }
+            }
+            return [PSCustomObject][ordered]@{ state = (Get-ToggleState -Entry $Entry) }
+        }
+        default { throw "Type de tweak inconnu pour '$($Entry.id)'" }
+    }
+}
+
+function Test-SnapshotEqual {
+    param($Left, $Right)
+    return ((ConvertTo-Json -InputObject $Left -Depth 6 -Compress) -eq (ConvertTo-Json -InputObject $Right -Depth 6 -Compress))
+}
+
+function Restore-ToggleSnapshot {
+    param($Entry, $Snapshot)
+    if (Test-SnapshotEqual (Get-ToggleSnapshot -Entry $Entry) $Snapshot) { return }
+    switch ($Entry.kind) {
+        'registry' {
+            if ($Snapshot.existed) {
+                $value = $Snapshot.value
+                # Un DWord relu au-dela de Int32 (ex: 4294967295) doit etre reecrit en signe.
+                if ($Entry.regType -eq 'DWord' -and [int64]$value -gt [int]::MaxValue) { $value = [int]([int64]$value - 4294967296L) }
+                Set-RegValue -Path $Entry.path -Name $Entry.name -Value $value -Type $Entry.regType
+            } else {
+                Remove-RegValue -Path $Entry.path -Name $Entry.name
+            }
+        }
+        'service' {
+            if (-not $Snapshot.startupType) { throw 'Type de demarrage d''origine inconnu.' }
+            $type = if ($Snapshot.startupType -eq 'Auto') { 'Automatic' } else { $Snapshot.startupType }
+            Set-ServiceState -ServiceName $Entry.serviceName -StartupType $type
+        }
+        'handler' {
+            if ($Script:PowerSettingHandlers.ContainsKey($Entry.handler) -and $Snapshot.scheme) {
+                $ids = $Script:PowerSettingHandlers[$Entry.handler]
+                & powercfg /setacvalueindex $Snapshot.scheme $ids[0] $ids[1] ([int]$Snapshot.ac) | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'powercfg a refuse de restaurer le reglage (plan d''alimentation supprime ?).' }
+                & powercfg /setdcvalueindex $Snapshot.scheme $ids[0] $ids[1] ([int]$Snapshot.dc) | Out-Null
+                if ($Snapshot.scheme -eq (Get-ActiveSchemeGuid)) { & powercfg /setactive $Snapshot.scheme | Out-Null }
+                return
+            }
+            if ($Script:DnsHandlers -contains $Entry.handler) {
+                foreach ($a in @($Snapshot.adapters)) {
+                    if (@($a.servers).Count -gt 0) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @($a.servers) -ErrorAction Stop }
+                    else { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop }
+                }
+                return
+            }
+            if ($Snapshot.state -ne 'on' -and $Snapshot.state -ne 'off') { throw 'Etat d''origine inconnu : a regler manuellement.' }
+            if ((Get-ToggleState -Entry $Entry) -ne $Snapshot.state) { Set-ToggleValue -Entry $Entry -Enabled ($Snapshot.state -eq 'on') }
+            if ($Script:PowerPlanHandlers -contains $Entry.handler -and $Snapshot.activeScheme) {
+                & powercfg /setactive $Snapshot.activeScheme | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'Impossible de reactiver le plan d''alimentation d''origine.' }
+            }
+        }
+        default { throw "Type de tweak inconnu pour '$($Entry.id)'" }
+    }
 }
 
 # ============================================================
@@ -518,8 +635,10 @@ function Set-DnsProviderState {
     if ($Enabled) {
         foreach ($a in $adapters) {
             $current = Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-            $servers = @($current.ServerAddresses)
-            if (-not (Test-DnsIsKnownProvider $servers)) { $originals[[string]$a.ifIndex] = $servers }
+            # On memorise les serveurs saisis en dur, pas ceux recus par DHCP : les reecrire
+            # ensuite les figerait.
+            $servers = @(Get-StaticDnsServers $a.InterfaceGuid)
+            if (-not (Test-DnsIsKnownProvider $current.ServerAddresses)) { $originals[[string]$a.ifIndex] = $servers }
             try { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $Servers -ErrorAction Stop }
             catch { $failures++; Write-EngineLog "DNS $Label : echec sur $($a.Name): $($_.Exception.Message)" 'WARN' }
         }
@@ -1343,12 +1462,34 @@ public static class WoTimerProbe {
 # Points de restauration
 # ============================================================
 
+# Dernier point de restauration connu (numero + date), ou $null.
+function Get-LatestRestorePoint {
+    $points = @(Get-ComputerRestorePoint -ErrorAction SilentlyContinue)
+    if (-not $points) { return $null }
+    $last = $points | Sort-Object SequenceNumber | Select-Object -Last 1
+    $date = [System.Management.ManagementDateTimeConverter]::ToDateTime($last.CreationTime)
+    return [PSCustomObject]@{ sequence = [int]$last.SequenceNumber; date = $date }
+}
+
+# Cree un point de restauration et VERIFIE qu'il existe. Windows refuse (avec un simple
+# avertissement) d'en creer un second dans les 24 h : on le dit au lieu d'annoncer un succes.
 function Invoke-CreateRestorePoint {
     param($Payload)
     $desc = if ($Payload -and $Payload.description) { $Payload.description } else { 'WinOptiApp' }
+    $before = Get-LatestRestorePoint
+    if ($before -and $before.date -gt (Get-Date).AddHours(-24)) {
+        Write-EngineLog "Point de restauration recent deja present ($($before.date))" 'INFO'
+        return [PSCustomObject]@{ status = 'recent'; date = $before.date.ToString('dd/MM/yyyy HH:mm') }
+    }
     try { Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue } catch {}
-    Checkpoint-Computer -Description $desc -RestorePointType 'MODIFY_SETTINGS'
+    $warnings = $null
+    Checkpoint-Computer -Description $desc -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop -WarningVariable warnings -WarningAction SilentlyContinue
+    $after = Get-LatestRestorePoint
+    if (-not $after -or ($before -and $after.sequence -le $before.sequence)) {
+        throw "Windows n'a pas cree de point de restauration. $warnings"
+    }
     Write-EngineLog "Point de restauration cree: $desc" 'OK'
+    return [PSCustomObject]@{ status = 'created'; date = $after.date.ToString('dd/MM/yyyy HH:mm') }
 }
 
 function Invoke-ListRestorePoints {
@@ -1366,11 +1507,12 @@ function Invoke-RestartExplorer {
 }
 
 # ============================================================
-# Etat global / reset
+# Etat global / application / annulation
 # ============================================================
 
 function Invoke-GetAllStates {
     $result = @()
+    $originals = Get-Originals
     foreach ($entry in $Script:Catalog) {
         if (-not $entry.kind) { continue }
         $state = Get-ToggleState -Entry $entry
@@ -1381,7 +1523,7 @@ function Invoke-GetAllStates {
         if ($entry.guardRequiresDeviceClass) {
             $guardOk = $guardOk -and (Test-DeviceClassPresent -ClassName $entry.guardRequiresDeviceClass)
         }
-        $result += [PSCustomObject]@{ id = $entry.id; state = $state; guardOk = $guardOk }
+        $result += [PSCustomObject]@{ id = $entry.id; state = $state; guardOk = $guardOk; changed = $originals.ContainsKey($entry.id) }
     }
     return ,$result
 }
@@ -1396,7 +1538,24 @@ function Invoke-Apply {
             continue
         }
         try {
-            Set-ToggleValue -Entry $entry -Enabled ([bool]$item.enabled)
+            # L'etat d'origine est ecrit AVANT la modification : un plantage en cours de route
+            # ne doit pas le faire disparaitre.
+            $originals = Get-Originals
+            if (-not $originals.ContainsKey($entry.id)) {
+                $next = 1
+                foreach ($record in $originals.Values) { if ([int]$record.seq -ge $next) { $next = [int]$record.seq + 1 } }
+                $originals[$entry.id] = [PSCustomObject]@{ seq = $next; snapshot = (Get-ToggleSnapshot -Entry $entry) }
+                Save-Originals $originals
+            }
+            try {
+                Set-ToggleValue -Entry $entry -Enabled ([bool]$item.enabled)
+            } finally {
+                # Revenu a l'origine (ou echec sans effet) : il n'y a plus rien a annuler.
+                if (Test-SnapshotEqual (Get-ToggleSnapshot -Entry $entry) $originals[$entry.id].snapshot) {
+                    $originals.Remove($entry.id)
+                    Save-Originals $originals
+                }
+            }
             $results += [PSCustomObject]@{ id = $entry.id; ok = $true }
         } catch {
             Write-EngineLog "Echec application '$($entry.id)': $($_.Exception.Message)" 'ERREUR'
@@ -1406,17 +1565,26 @@ function Invoke-Apply {
     return ,$results
 }
 
-function Invoke-ResetCategory {
+# Remet les tweaks modifies par l'app (d'une categorie) dans leur etat d'origine, du plus
+# recent au plus ancien : un reglage fait sur un plan d'alimentation est annule avant que
+# le changement de plan lui-meme le soit.
+function Invoke-RevertCategory {
     param($Payload)
     $category = if ($Payload) { $Payload.category } else { $null }
-    $entries = $Script:Catalog | Where-Object { $_.kind -and (-not $category -or $_.category -eq $category) }
+    $originals = Get-Originals
+    $entries = @($Script:Catalog |
+        Where-Object { $_.kind -and (-not $category -or $_.category -eq $category) -and $originals.ContainsKey($_.id) } |
+        Sort-Object { [int]$originals[$_.id].seq } -Descending)
     $results = @()
     foreach ($entry in $entries) {
         try {
-            Set-ToggleValue -Entry $entry -Enabled (Get-DefaultEnabled -Entry $entry)
+            Restore-ToggleSnapshot -Entry $entry -Snapshot $originals[$entry.id].snapshot
+            $originals.Remove($entry.id)
+            Save-Originals $originals
+            Write-EngineLog "Annulation '$($entry.id)'" 'OK'
             $results += [PSCustomObject]@{ id = $entry.id; ok = $true }
         } catch {
-            Write-EngineLog "Echec reset '$($entry.id)': $($_.Exception.Message)" 'ERREUR'
+            Write-EngineLog "Echec annulation '$($entry.id)': $($_.Exception.Message)" 'ERREUR'
             $results += [PSCustomObject]@{ id = $entry.id; ok = $false; error = $_.Exception.Message }
         }
     }
@@ -1431,7 +1599,7 @@ try {
     $data = switch ($Action) {
         'GetAllStates' { Invoke-GetAllStates }
         'Apply' { Invoke-Apply -Payload $Script:Payload }
-        'ResetCategory' { Invoke-ResetCategory -Payload $Script:Payload }
+        'RevertCategory' { Invoke-RevertCategory -Payload $Script:Payload }
         'ListStartupApps' { Invoke-ListStartupApps }
         'SetStartupApp' { Invoke-SetStartupApp -Payload $Script:Payload; $null }
         'ListBloatApps' { Invoke-ListBloatApps }
@@ -1444,7 +1612,7 @@ try {
         'RemoveFullscreenOptApp' { Invoke-RemoveFullscreenOptApp -Payload $Script:Payload; $null }
         'ListAudioDevices' { Invoke-ListAudioDevices }
         'SetAudioDeviceEffects' { Invoke-SetAudioDeviceEffects -Payload $Script:Payload; $null }
-        'CreateRestorePoint' { Invoke-CreateRestorePoint -Payload $Script:Payload; $null }
+        'CreateRestorePoint' { Invoke-CreateRestorePoint -Payload $Script:Payload }
         'ListRestorePoints' { Invoke-ListRestorePoints }
         'MeasureTimer' { Invoke-MeasureTimer -Payload $Script:Payload }
         'GetEnvironmentInfo' { [PSCustomObject]@{ isAdmin = (Test-IsElevated) } }

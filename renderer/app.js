@@ -24,7 +24,8 @@
     currentGuideEntryId: null,
     guideSearchQuery: '',
     guideCollapsedCategories: new Set(),
-    isAdmin: true
+    isAdmin: true,
+    busy: null
   };
 
   const sidebarEl = document.getElementById('sidebar');
@@ -218,6 +219,7 @@
     sw.appendChild(knob);
     if (!disabled) {
       sw.addEventListener('click', () => {
+        if (state.busy) return;
         const nowOn = effectiveState(id) === 'on';
         state.pending[id] = !nowOn;
         renderPage();
@@ -237,16 +239,19 @@
     const dirtyCount = Object.keys(state.pending).length;
     const applyBtn = document.createElement('button');
     applyBtn.className = 'btn btn-primary';
-    applyBtn.textContent = dirtyCount ? `Appliquer (${dirtyCount})` : 'Appliquer';
-    applyBtn.disabled = dirtyCount === 0;
+    applyBtn.textContent = state.busy || (dirtyCount ? `Appliquer (${dirtyCount})` : 'Appliquer');
+    applyBtn.disabled = !!state.busy || dirtyCount === 0;
     applyBtn.addEventListener('click', () => applyPending(cat));
     actions.appendChild(applyBtn);
 
-    const resetBtn = document.createElement('button');
-    resetBtn.className = 'btn';
-    resetBtn.textContent = 'Reinitialiser cette categorie';
-    resetBtn.addEventListener('click', () => resetCategory(cat));
-    actions.appendChild(resetBtn);
+    const changed = changedEntries(cat);
+    const revertBtn = document.createElement('button');
+    revertBtn.className = 'btn';
+    revertBtn.textContent = changed.length ? `Annuler les changements de l'app (${changed.length})` : 'Annuler les changements de l\'app';
+    revertBtn.title = 'Remet les reglages modifies par l\'app dans l\'etat ou ils etaient avant. Les autres ne sont pas touches.';
+    revertBtn.disabled = !!state.busy || changed.length === 0;
+    revertBtn.addEventListener('click', () => revertCategory(cat));
+    actions.appendChild(revertBtn);
 
     if (toggleEntriesForCategory(cat).some((e) => e.requiresExplorerRestart)) {
       const explorerBtn = document.createElement('button');
@@ -337,28 +342,75 @@
       return e && e.category === cat;
     });
     if (!ids.length) return;
+    // Fige avant toute attente : changer de page vide state.pending.
     const payload = ids.map((id) => ({ id, enabled: state.pending[id] }));
-    const res = await window.api.callEngine('Apply', payload);
-    if (!res.ok) { toast('Echec de l\'application: ' + res.error, false); return; }
-    let okCount = 0;
-    (res.data || []).forEach((r) => {
-      if (r.ok) okCount++; else toast(`${r.id}: ${r.error}`, false);
-      delete state.pending[r.id];
-    });
-    if (okCount) toast(`${okCount} tweak(s) applique(s).`, true);
-    await refreshStates();
+    setBusy('Point de restauration...');
+    try {
+      if (!(await ensureRestorePoint())) return;
+      setBusy('Application...');
+      const res = await window.api.callEngine('Apply', payload);
+      if (!res.ok) { toast('Echec de l\'application: ' + res.error, false); return; }
+      let okCount = 0;
+      (res.data || []).forEach((r) => {
+        if (r.ok) okCount++; else toast(`${labelOf(r.id)} : ${r.error}`, false);
+        delete state.pending[r.id];
+      });
+      if (okCount) toast(`${okCount} tweak(s) applique(s).`, true);
+      await refreshStates();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  // Cree un point de restauration avant de modifier quoi que ce soit. Si c'est impossible,
+  // l'utilisateur decide explicitement s'il continue sans filet.
+  async function ensureRestorePoint() {
+    toast('Verification du point de restauration (peut prendre une minute)...', true);
+    const res = await window.api.callEngine('CreateRestorePoint', { description: 'WinOptiApp - avant modifications' });
+    if (res.ok) { toast(restorePointMessage(res.data), true); return true; }
+    return confirm(`Impossible de creer un point de restauration :\n${res.error}\n\nAppliquer quand meme, sans ce filet de securite ?`);
+  }
+
+  function restorePointMessage(data) {
+    if (data && data.status === 'recent') return `Un point de restauration du ${data.date} existe deja (Windows n'en cree qu'un par 24 h).`;
+    return 'Point de restauration cree.';
+  }
+
+  // Un seul travail du moteur a la fois : le libelle remplace celui du bouton Appliquer.
+  function setBusy(label) {
+    state.busy = label;
     renderSidebar();
     renderPage();
   }
 
-  async function resetCategory(cat) {
-    const res = await window.api.callEngine('ResetCategory', { category: cat });
-    if (!res.ok) { toast('Echec de la reinitialisation: ' + res.error, false); return; }
-    toast('Categorie reinitialisee aux valeurs par defaut.', true);
+  function labelOf(id) {
+    const e = state.catalog.find((x) => x.id === id);
+    return e ? e.label : id;
+  }
+
+  // Tweaks de la categorie que l'app a modifies (donc annulables).
+  function changedEntries(cat) {
+    return entriesForCategory(cat).filter((e) => state.statesById[e.id] && state.statesById[e.id].changed);
+  }
+
+  async function revertCategory(cat) {
+    const entries = changedEntries(cat);
+    if (!entries.length) return;
+    const list = entries.map((e) => '- ' + e.label).join('\n');
+    if (!confirm(`Remettre ces reglages dans l'etat ou ils etaient avant que l'app les modifie ?\n\n${list}`)) return;
     state.pending = {};
-    await refreshStates();
-    renderSidebar();
-    renderPage();
+    setBusy('Annulation...');
+    try {
+      const res = await window.api.callEngine('RevertCategory', { category: cat });
+      if (!res.ok) { toast('Echec de l\'annulation: ' + res.error, false); return; }
+      const results = res.data || [];
+      results.filter((r) => !r.ok).forEach((r) => toast(`${labelOf(r.id)} : ${r.error}`, false));
+      const okCount = results.filter((r) => r.ok).length;
+      if (okCount) toast(`${okCount} reglage(s) remis dans leur etat d'origine.`, true);
+      await refreshStates();
+    } finally {
+      setBusy(null);
+    }
   }
 
   function renderSpecialWidget(entry) {
@@ -815,7 +867,7 @@
   }
 
   async function renderRestorePage() {
-    header('Points de restauration', 'Filet de securite ultime : cree par l\'app avant les series de modifications importantes. La restauration effective se fait via l\'outil Windows natif.');
+    header('Points de restauration', 'Filet de securite ultime : l\'app en cree un avant chaque "Appliquer", sauf s\'il en existe deja un de moins de 24 h. La restauration effective se fait via l\'outil Windows natif.');
 
     const actions = document.createElement('div');
     actions.className = 'page-actions';
@@ -829,7 +881,7 @@
       const res = await window.api.callEngine('CreateRestorePoint', { description: 'WinOptiApp - manuel' });
       createBtn.disabled = false;
       if (!res.ok) { toast('Echec: ' + res.error, false); return; }
-      toast('Point de restauration cree.', true);
+      toast(restorePointMessage(res.data), true);
       loadPoints();
     });
     actions.appendChild(createBtn);

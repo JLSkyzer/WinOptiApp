@@ -63,11 +63,10 @@ comme valeur par défaut Windows client.
 
 Aucun des 61 tweaks ne touche Defender, VBS, les mitigations CPU ou Windows Update **[lu]**
 (les mentions de « Defender » dans le catalogue sont des phrases de protection).
-**Correction du 2026-11-26** : l'app ne crée **pas** de point de restauration automatiquement,
-seul un bouton manuel de la page « Points de restauration » le fait **[lu]** (`renderer/app.js`).
-Les interrupteurs sont réversibles via l'app, mais pas la désinstallation d'applications, et
-« Réinitialiser cette catégorie » ne ramène pas toujours l'état d'avant (elle désactive par
-exemple le RSS, activé par défaut sous Windows). Réserves par tweak :
+Les interrupteurs sont réversibles via l'app, mais pas la désinstallation d'applications. La
+version auditée ne créait aucun point de restauration automatiquement et sa réinitialisation de
+catégorie ne ramenait pas l'état d'avant : voir la correction du 2026-11-26 en fin de document.
+Réserves par tweak :
 
 **Sûrs sans réserve (`basique`)** : plan Performances élevées, réglages réseau (veille de la
 carte, Delivery Optimization, DNS), effets visuels, Mode Jeu, GameDVR, Fax, DMWAppPush,
@@ -231,6 +230,31 @@ Les `.nip` du pack n'ont pas été audités ni repris ; la fiche NVIDIA Profile 
 déconseille d'importer un profil sans l'avoir lu.
 
 Il ne reste plus de travail planifié issu de cet audit.
+
+### Réalisé le 2026-11-26 : annulation fiable et point de restauration automatique
+
+- « Réinitialiser cette catégorie » est remplacé par **« Annuler les changements de l'app »**.
+  Avant la première modification d'un tweak, le moteur mémorise son état réel dans
+  `%LOCALAPPDATA%\WinOptiApp\state\originals.json` (valeur de registre exacte, type de démarrage
+  du service, réglage du plan d'alimentation, plan actif, DNS saisis en dur). L'annulation ne
+  touche que ces tweaks, du plus récent au plus ancien, après confirmation, et affiche chaque
+  échec. Un tweak modifié **avant** cette version n'est pas au journal : il se désactive par son
+  interrupteur.
+- Les listes spéciales (démarrage, désinstallation, préférence GPU, plein écran, audio) ne sont
+  pas couvertes par le journal.
+- Pour les autres handlers, l'état mémorisé est « actif / inactif » : une configuration
+  intermédiaire (ex. une carte réseau sur deux) n'est pas reproduite à l'identique.
+- « Appliquer » crée d'abord un point de restauration. S'il en existe un de moins de 24 h,
+  Windows n'en crée pas d'autre et l'app le dit. En cas d'échec, l'utilisateur doit confirmer
+  pour continuer. Le bouton manuel ne peut plus annoncer un succès quand Windows a refusé.
+- Le DNS d'origine mémorisé est désormais celui saisi en dur ; un DNS reçu par DHCP n'est plus
+  réécrit comme DNS fixe à la désactivation.
+
+Vérifié : 30 tests isolés (journal, annulation, point de restauration simulé), photographie des
+68 tweaks réels sans échec, arguments de restauration alimentation/DNS contrôlés par doublures,
+interface pilotée dans un navigateur avec un moteur simulé. **Non vérifié** : application et
+annulation réelles sur la machine, création réelle d'un point de restauration (nécessite les
+droits administrateur), fenêtre Electron.
 
 ## Annexe — empreintes SHA-256 du pack
 
