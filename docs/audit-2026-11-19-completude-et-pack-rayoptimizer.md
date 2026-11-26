@@ -62,9 +62,12 @@ comme valeur par défaut Windows client.
 ## 3. Les 61 tweaks actuels : lesquels sont sûrs à activer ou désactiver
 
 Aucun des 61 tweaks ne touche Defender, VBS, les mitigations CPU ou Windows Update **[lu]**
-(les mentions de « Defender » dans le catalogue sont des phrases de protection). L'app crée
-un point de restauration (`Invoke-CreateRestorePoint`). Tous les tweaks sont réversibles via
-l'app. Réserves par tweak :
+(les mentions de « Defender » dans le catalogue sont des phrases de protection).
+**Correction du 2026-11-26** : l'app ne crée **pas** de point de restauration automatiquement,
+seul un bouton manuel de la page « Points de restauration » le fait **[lu]** (`renderer/app.js`).
+Les interrupteurs sont réversibles via l'app, mais pas la désinstallation d'applications, et
+« Réinitialiser cette catégorie » ne ramène pas toujours l'état d'avant (elle désactive par
+exemple le RSS, activé par défaut sous Windows). Réserves par tweak :
 
 **Sûrs sans réserve (`basique`)** : plan Performances élevées, réglages réseau (veille de la
 carte, Delivery Optimization, DNS), effets visuels, Mode Jeu, GameDVR, Fax, DMWAppPush,
