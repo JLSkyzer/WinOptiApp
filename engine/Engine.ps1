@@ -327,8 +327,10 @@ function Set-HandlerState_PowerPlanUltimate {
 }
 
 function Get-HandlerState_UsbSelectiveSuspend {
-    $out = & powercfg /q SCHEME_CURRENT $Script:GuidSubUsb $Script:GuidUsbSelectSuspend 2>&1
-    if ($out -match "actuel du paramètre de courant alternatif\s*:\s*0x0*0\b" -or $out -match 'Current AC Power Setting Index:\s*0x0*0\b') { return 'on' }
+    # Lecture independante de la langue : on ne compare aucun texte affiche par powercfg.
+    $v = Get-PowerSettingIndexes -SubGroup $Script:GuidSubUsb -Setting $Script:GuidUsbSelectSuspend
+    if (-not $v) { return 'unknown' }
+    if ($v.Ac -eq 0) { return 'on' }
     return 'off'
 }
 
@@ -345,8 +347,9 @@ $Script:GuidSubProcessor = '54533251-82be-4824-96c1-47b60b740d00'
 $Script:GuidPerfBoostMode = 'be337238-0d82-4146-a960-4f3749d470c7'
 
 function Get-HandlerState_CpuBoostAggressive {
-    $out = & powercfg /q SCHEME_CURRENT $Script:GuidSubProcessor $Script:GuidPerfBoostMode 2>&1
-    if ($out -match "actuel du paramètre de courant alternatif\s*:\s*0x0*2\b" -or $out -match 'Current AC Power Setting Index:\s*0x0*2\b') { return 'on' }
+    $v = Get-PowerSettingIndexes -SubGroup $Script:GuidSubProcessor -Setting $Script:GuidPerfBoostMode
+    if (-not $v) { return 'unknown' }
+    if ($v.Ac -eq 2) { return 'on' }
     return 'off'
 }
 
@@ -1640,6 +1643,9 @@ function Invoke-RevertCategory {
 # ============================================================
 # Dispatch principal
 # ============================================================
+
+# Charge par un test (". .\Engine.ps1 -Action Test") : on s'arrete apres les fonctions.
+if ($MyInvocation.InvocationName -eq '.') { return }
 
 try {
     $data = switch ($Action) {
