@@ -34,7 +34,8 @@
       "requestedExecutionLevel": "requireAdministrator"
     },
     "portable": {
-      "artifactName": "WinOptiApp-Portable.exe"
+      "artifactName": "WinOptiApp-Portable.exe",
+      "requestExecutionLevel": "admin"
     }
   }
 }

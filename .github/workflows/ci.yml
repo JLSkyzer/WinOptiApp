@@ -39,6 +39,10 @@ jobs:
       - name: Construire l'exécutable portable
         run: npm run build -- --publish never
 
+      - name: Vérifier que le lanceur demande les droits administrateur
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\Check-Portable.ps1
+
       - uses: actions/upload-artifact@v7
         with:
           name: WinOptiApp-Portable
