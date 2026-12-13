@@ -18,6 +18,7 @@
   const state = {
     catalog: [],
     statesById: {},
+    statesLoaded: false,
     pending: {},
     guideSteps: [],
     currentPage: 'dashboard',
@@ -95,18 +96,25 @@
   }
 
   async function init() {
-    const [catalog, guideSteps, envInfo] = await Promise.all([
+    const [catalog, guideSteps] = await Promise.all([
       window.api.getCatalog(),
-      window.api.getGuideSteps(),
-      window.api.callEngine('GetEnvironmentInfo')
+      window.api.getGuideSteps()
     ]);
     state.catalog = catalog;
     state.guideSteps = guideSteps;
-    state.isAdmin = envInfo.ok ? !!envInfo.data.isAdmin : true;
-    await refreshStates();
-    renderAdminBanner();
+    // L'interface s'affiche tout de suite ; l'etat du PC arrive quelques secondes plus tard.
     renderSidebar();
     renderPage();
+    window.api.callEngine('GetEnvironmentInfo').then((envInfo) => {
+      state.isAdmin = envInfo.ok ? !!envInfo.data.isAdmin : true;
+      renderAdminBanner();
+    });
+    await refreshStates();
+    state.statesLoaded = true;
+    renderSidebar();
+    // Le guide et les points de restauration ne dependent pas des etats : ne pas les redessiner,
+    // on perdrait la position et la recherche en cours.
+    if (state.currentPage !== 'guide' && state.currentPage !== 'restore') renderPage();
   }
 
   function renderAdminBanner() {
@@ -134,7 +142,7 @@
     CATEGORY_ORDER.forEach((cat) => {
       const meta = CATEGORY_META[cat];
       const counts = categoryCounts(cat);
-      addNavItem(cat, meta.label, counts.total ? `${counts.on}/${counts.total}` : null);
+      addNavItem(cat, meta.label, state.statesLoaded && counts.total ? `${counts.on}/${counts.total}` : null);
     });
 
     const groupLabel2 = document.createElement('div');
@@ -203,8 +211,11 @@
       const counts = categoryCounts(cat);
       const card = document.createElement('div');
       card.className = 'dash-card';
+      const countsText = state.statesLoaded
+        ? `<span class="count-on">${counts.on}</span> / ${counts.total} actives`
+        : 'Lecture en cours...';
       card.innerHTML = `<div class="dash-card-title">${meta.label}</div>
-        <div class="dash-card-counts"><span class="count-on">${counts.on}</span> / ${counts.total} actives</div>`;
+        <div class="dash-card-counts">${countsText}</div>`;
       card.addEventListener('click', () => { state.currentPage = cat; state.pending = {}; renderSidebar(); renderPage(); });
       grid.appendChild(card);
     });
@@ -231,6 +242,14 @@
   function renderCategoryPage(cat) {
     const meta = CATEGORY_META[cat];
     header(meta.label, meta.desc);
+
+    if (!state.statesLoaded) {
+      const note = document.createElement('div');
+      note.className = 'spinner-note';
+      note.textContent = 'Lecture de l\'etat actuel du PC...';
+      contentEl.appendChild(note);
+      return;
+    }
 
     const actions = document.createElement('div');
     actions.className = 'page-actions';

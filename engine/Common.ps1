@@ -85,11 +85,13 @@ function Test-IsElevated {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# Lu dans le registre (instantane) plutot que par Get-Service + WMI (plusieurs secondes).
+# Memes libelles que Win32_Service.StartMode : le journal des etats d'origine les stocke.
 function Get-ServiceStartupType {
     param([string]$ServiceName)
-    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    if (-not $svc) { return $null }
-    return (Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'").StartMode
+    $start = Get-RegValue -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name 'Start'
+    if ($null -eq $start) { return $null }
+    return @('Boot', 'System', 'Auto', 'Manual', 'Disabled')[[int]$start]
 }
 
 function Set-ServiceState {
@@ -106,8 +108,20 @@ function Set-ServiceState {
     Write-EngineLog "Service $ServiceName -> $StartupType" 'OK'
 }
 
+$Script:PresentDevices = $null
+
+# Peripheriques en bon etat, lus une seule fois par execution. Meme liste que
+# Get-PnpDevice -Status OK, sans charger son module ni refaire la requete pour chaque classe.
+function Get-PresentDevices {
+    if ($null -eq $Script:PresentDevices) {
+        $Script:PresentDevices = @(Get-CimInstance -ClassName Win32_PnPEntity -Property Name, PNPClass, PNPDeviceID -Filter "Status='OK'" -ErrorAction SilentlyContinue | ForEach-Object {
+            [PSCustomObject]@{ Class = $_.PNPClass; InstanceId = $_.PNPDeviceID; FriendlyName = $_.Name }
+        })
+    }
+    return $Script:PresentDevices
+}
+
 function Test-DeviceClassPresent {
     param([string]$ClassName)
-    $devices = Get-PnpDevice -Class $ClassName -Status OK -ErrorAction SilentlyContinue
-    return (@($devices).Count -gt 0)
+    return (@(Get-PresentDevices | Where-Object { $_.Class -eq $ClassName }).Count -gt 0)
 }

@@ -154,9 +154,11 @@ function Get-ToggleSnapshot {
                 return [PSCustomObject][ordered]@{ state = (Get-ToggleState -Entry $Entry); activeScheme = (Get-ActiveSchemeGuid) }
             }
             if ($Script:DnsHandlers -contains $Entry.handler) {
-                $list = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Sort-Object ifIndex | ForEach-Object {
-                    [PSCustomObject][ordered]@{ ifIndex = [int]$_.ifIndex; servers = @(Get-StaticDnsServers $_.InterfaceGuid) }
+                $list = @(Get-PhysicalAdapters | Sort-Object InterfaceIndex | ForEach-Object {
+                    [PSCustomObject][ordered]@{ ifIndex = [int]$_.InterfaceIndex; servers = @(Get-StaticDnsServers $_.DeviceID) }
                 })
+                # Une liste vide ne permettrait aucune annulation : on refuse de modifier a l'aveugle.
+                if ($list.Count -eq 0) { throw 'Aucun adaptateur reseau physique detecte.' }
                 return [PSCustomObject][ordered]@{ adapters = $list }
             }
             return [PSCustomObject][ordered]@{ state = (Get-ToggleState -Entry $Entry) }
@@ -214,6 +216,43 @@ function Restore-ToggleSnapshot {
         }
         default { throw "Type de tweak inconnu pour '$($Entry.id)'" }
     }
+}
+
+# ============================================================
+# Lectures reseau directes (CIM)
+# ============================================================
+# Les cmdlets Get-NetAdapter*, Get-DnsClientServerAddress et Get-NetOffloadGlobalSetting chargent
+# chacune leur module (1 a 2 s par module) a chaque lancement du moteur. Pour LIRE l'etat, on
+# interroge les memes classes CIM directement. Les ecritures gardent les cmdlets.
+
+$Script:PhysicalAdapters = $null
+
+# Equivalent de Get-NetAdapter -Physical : la meme option de requete CIM que la cmdlet.
+function Get-PhysicalAdapters {
+    if ($null -eq $Script:PhysicalAdapters) {
+        try {
+            $session = [Microsoft.Management.Infrastructure.CimSession]::Create([NullString]::Value)
+            $options = New-Object Microsoft.Management.Infrastructure.Options.CimOperationOptions
+            $options.SetCustomOption('Physical', $true, $false)
+            $Script:PhysicalAdapters = @($session.QueryInstances('root/StandardCimv2', 'WQL', 'SELECT * FROM MSFT_NetAdapter', $options))
+        } catch {
+            Write-EngineLog "Lecture des cartes reseau impossible: $($_.Exception.Message)" 'WARN'
+            return @()
+        }
+    }
+    return $Script:PhysicalAdapters
+}
+
+function Get-NetCim {
+    param([string]$ClassName)
+    return @(Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName $ClassName -ErrorAction SilentlyContinue)
+}
+
+# Serveurs DNS IPv4 actuellement utilises par une interface (AddressFamily 2 = IPv4).
+function Get-CurrentDnsServers {
+    param([int]$InterfaceIndex)
+    $row = Get-NetCim 'MSFT_DNSClientServerAddress' | Where-Object { $_.InterfaceIndex -eq $InterfaceIndex -and $_.AddressFamily -eq 2 }
+    return @($row.ServerAddresses | Where-Object { $_ })
 }
 
 # ============================================================
@@ -444,7 +483,7 @@ function Set-HandlerState_NetworkNagle {
 }
 
 function Get-HandlerState_NetworkRSS {
-    $adapters = Get-NetAdapterRss -ErrorAction SilentlyContinue
+    $adapters = Get-NetCim 'MSFT_NetAdapterRssSettingData'
     if (-not $adapters) { return 'unknown' }
     foreach ($a in $adapters) { if ($a.Enabled) { return 'on' } }
     return 'off'
@@ -471,7 +510,7 @@ function Set-HandlerState_NetworkRSS {
 }
 
 function Get-HandlerState_NetworkEEE {
-    $props = Get-NetAdapterAdvancedProperty -DisplayName '*Energy Efficient*' -ErrorAction SilentlyContinue
+    $props = Get-NetCim 'MSFT_NetAdapterAdvancedPropertySettingData' | Where-Object { $_.DisplayName -like '*Energy Efficient*' }
     if (-not $props) { return 'unknown' }
     foreach ($p in $props) { if ($p.DisplayValue -notmatch 'Disabled|Off|Desactive') { return 'off' } }
     return 'on'
@@ -502,7 +541,7 @@ function Set-HandlerState_NetworkEEE {
 }
 
 function Get-HandlerState_NetworkIPv6Disable {
-    $bindings = Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
+    $bindings = Get-NetCim 'MSFT_NetAdapterBindingSettingData' | Where-Object { $_.ComponentID -eq 'ms_tcpip6' }
     if (-not $bindings) { return 'unknown' }
     $anyEnabled = $bindings | Where-Object { $_.Enabled }
     if ($anyEnabled) { return 'off' }
@@ -524,9 +563,10 @@ function Set-HandlerState_NetworkIPv6Disable {
 }
 
 function Get-HandlerState_NetworkPowerManagementDisable {
-    $adapters = Get-NetAdapterPowerManagement -ErrorAction SilentlyContinue
+    $adapters = Get-NetCim 'MSFT_NetAdapterPowerManagementSettingData'
     if (-not $adapters) { return 'unknown' }
-    $anyAllowed = $adapters | Where-Object { $_.AllowComputerToTurnOffDevice -eq 'Enabled' }
+    # Valeur brute : 0 non pris en charge, 1 desactive, 2 active, 3 inactif.
+    $anyAllowed = $adapters | Where-Object { $_.AllowComputerToTurnOffDevice -eq 2 }
     if ($anyAllowed) { return 'off' }
     return 'on'
 }
@@ -552,7 +592,7 @@ function Set-HandlerState_NetworkPowerManagementDisable {
 }
 
 function Get-MsiTargetNetworkDevices {
-    return @(Get-PnpDevice -Class Net -Status OK -ErrorAction SilentlyContinue)
+    return @(Get-PresentDevices | Where-Object { $_.Class -eq 'Net' })
 }
 
 function Get-HandlerState_MsiModeNetwork {
@@ -605,16 +645,16 @@ function Test-DnsIsKnownProvider {
 
 function Get-DnsProviderState {
     param([string[]]$Servers)
-    $adapters = Get-NetAdapter -Physical -ErrorAction SilentlyContinue
+    $adapters = @(Get-PhysicalAdapters)
     if (-not $adapters) { return 'unknown' }
     $wanted = Get-DnsKey $Servers
     $all = $true
     $any = $false
     foreach ($a in $adapters) {
-        $current = Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-        if (-not $current -or -not $current.ServerAddresses -or $current.ServerAddresses.Count -eq 0) { continue }
+        $current = @(Get-CurrentDnsServers $a.InterfaceIndex)
+        if ($current.Count -eq 0) { continue }
         $any = $true
-        if ((Get-DnsKey $current.ServerAddresses) -ne $wanted) { $all = $false }
+        if ((Get-DnsKey $current) -ne $wanted) { $all = $false }
     }
     if (-not $any) { return 'unknown' }
     if ($all) { return 'on' }
@@ -677,9 +717,10 @@ function Set-HandlerState_DnsQuad9 { param([bool]$Enabled) Set-DnsProviderState 
 # --- TCP : Receive Segment Coalescing (regroupement des segments recus) ---
 
 function Get-HandlerState_TcpRscDisable {
-    $s = Get-NetOffloadGlobalSetting -ErrorAction SilentlyContinue
+    $s = Get-NetCim 'MSFT_NetOffloadGlobalSetting' | Select-Object -First 1
     if (-not $s -or $null -eq $s.ReceiveSegmentCoalescing) { return 'unknown' }
-    if ("$($s.ReceiveSegmentCoalescing)" -eq 'Disabled') { return 'on' }
+    # Valeur brute : 0 desactive, 1 active.
+    if ([int]$s.ReceiveSegmentCoalescing -eq 0) { return 'on' }
     return 'off'
 }
 
@@ -695,8 +736,8 @@ function Set-HandlerState_TcpRscDisable {
 # ============================================================
 
 function Get-MsiTargetDevices {
-    $gpu = Get-PnpDevice -Class Display -Status OK -ErrorAction SilentlyContinue
-    $usb = Get-PnpDevice -Class USB -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match 'Host Controller' }
+    $gpu = Get-PresentDevices | Where-Object { $_.Class -eq 'Display' }
+    $usb = Get-PresentDevices | Where-Object { $_.Class -eq 'USB' -and $_.FriendlyName -match 'Host Controller' }
     return @($gpu) + @($usb)
 }
 
@@ -823,14 +864,19 @@ $Script:TelemetryTasks = @(
 function Get-HandlerState_ScheduledTasksTelemetry {
     $found = 0
     $disabled = 0
+    try {
+        $scheduler = New-Object -ComObject Schedule.Service
+        $scheduler.Connect()
+    } catch {
+        Write-EngineLog "Planificateur de taches inaccessible: $($_.Exception.Message)" 'WARN'
+        return 'unknown'
+    }
     foreach ($t in $Script:TelemetryTasks) {
-        $taskPath = Split-Path $t -Parent
-        $taskName = Split-Path $t -Leaf
-        $task = Get-ScheduledTask -TaskPath "$taskPath\" -TaskName $taskName -ErrorAction SilentlyContinue
-        if ($task) {
-            $found++
-            if ($task.State -eq 'Disabled') { $disabled++ }
-        }
+        # GetTask leve une exception si la tache n'existe pas sur ce PC.
+        try { $task = $scheduler.GetFolder((Split-Path $t -Parent)).GetTask((Split-Path $t -Leaf)) }
+        catch { continue }
+        $found++
+        if ([int]$task.State -eq 1) { $disabled++ }   # 1 = desactivee
     }
     if ($found -eq 0) { return 'unknown' }
     if ($disabled -eq $found) { return 'on' }
