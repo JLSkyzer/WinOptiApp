@@ -40,7 +40,11 @@ try {
         Check "$($e.id) : libelle et categorie" ([bool]($e.label -and $e.category -and $e.risk)) $true
         switch ($e.kind) {
             'registry' { Check "$($e.id) : chemin de registre" ([bool]($e.path -and $e.name -and $e.regType)) $true }
-            'service' { Check "$($e.id) : service" ([bool]($e.serviceName -and $e.onValue -and $e.offValue)) $true }
+            'service' {
+                Check "$($e.id) : service" ([bool]($e.serviceName -and $e.onValue -and $e.offValue)) $true
+                # L'app change le type de demarrage sans arreter le service.
+                Check "$($e.id) : redemarrage signale" ([bool]$e.requiresRestart) $true
+            }
             'handler' {
                 Check "$($e.id) : lecture" ([bool](Get-Command "Get-HandlerState_$($e.handler)" -ErrorAction SilentlyContinue)) $true
                 Check "$($e.id) : ecriture" ([bool](Get-Command "Set-HandlerState_$($e.handler)" -ErrorAction SilentlyContinue)) $true
@@ -102,6 +106,12 @@ try {
     Check 'DNS Cloudflare' (Get-HandlerState_DnsFast) 'on'
     Check 'DNS Google' (Get-HandlerState_DnsGoogle) 'off'
 
+    # ------------------------------------------------------------ Etats relus apres une modification
+    $ids = @((Get-AffectedStates -Ids @('usb-selective-suspend')) | ForEach-Object { $_.id } | Sort-Object)
+    Check 'groupe alimentation relu' ($ids -join ',') 'core-parking-disable,cpu-boost-aggressive,power-plan-highperf,power-plan-ultimate,usb-selective-suspend'
+    $ids = @((Get-AffectedStates -Ids @('dns-google')) | ForEach-Object { $_.id } | Sort-Object)
+    Check 'groupe DNS relu' ($ids -join ',') 'dns-fast,dns-google,dns-quad9'
+
     # ------------------------------------------------------------ Appliquer puis annuler
     $Script:Catalog = @(
         (O @{ id = 't-absent'; kind = 'registry'; category = 'test'; path = $testKey; name = 'Absent'; regType = 'DWord'; onValue = 1; offValue = 0 }),
@@ -122,6 +132,11 @@ try {
     Check 'valeur d''origine remise' (Get-RegValue -Path $testKey -Name 'Present') 7
     Check 'reglage non touche' (Get-RegValue -Path $testKey -Name 'Intact') 5
     Check 'journal vide' @((Get-Originals).Keys).Count 0
+
+    $report = New-ChangeReport (Invoke-Apply -Payload @((O @{ id = 't-present'; enabled = $true })))
+    Check 'rapport : seul le tweak modifie est relu' (@($report.states | ForEach-Object { $_.id }) -join ',') 't-present'
+    Check 'rapport : nouvel etat' $report.states[0].state 'on'
+    Check 'rapport : listes meme avec un seul element' (($report | ConvertTo-Json -Depth 5 -Compress) -match '"results":\[.*"states":\[') $true
 
     # ------------------------------------------------------------ Moteur reel, en lecture seule
     $info = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $engine -Action GetEnvironmentInfo | ConvertFrom-Json

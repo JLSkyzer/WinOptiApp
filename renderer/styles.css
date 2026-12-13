@@ -189,7 +189,22 @@ html, body {
 .badge-basique { background: rgba(62,207,106,0.15); color: var(--green); }
 .badge-intermediaire { background: rgba(232,163,61,0.15); color: var(--orange); }
 .badge-avance { background: rgba(232,80,61,0.15); color: var(--red); }
-.badge-restart { background: rgba(255,255,255,0.08); color: var(--text-dim); }
+.badge-restart { background: rgba(224,160,48,0.18); color: #e8b04a; }
+.badge-live { background: rgba(255,255,255,0.08); color: var(--text-dim); }
+
+.notice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  border: 1px solid rgba(255,255,255,0.14);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+.notice-restart { display: block; border-color: rgba(224,160,48,0.5); line-height: 1.6; }
 
 .switch {
   position: relative;

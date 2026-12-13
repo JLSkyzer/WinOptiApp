@@ -28,7 +28,7 @@ jobs:
       - name: Vérifier la syntaxe JavaScript
         shell: bash
         run: |
-          for f in main.js preload.js renderer/app.js; do
+          for f in main.js preload.js engine-client.js renderer/app.js; do
             node --check "$f"
           done
 
@@ -36,12 +36,18 @@ jobs:
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 
+      - name: Tester le moteur gardé ouvert
+        run: node tests/engine-client.test.js
+
       - name: Construire l'exécutable portable
         run: npm run build -- --publish never
 
       - name: Vérifier que le lanceur demande les droits administrateur
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\Check-Portable.ps1
+
+      - name: Vérifier le contenu du paquet
+        run: node tests/check-package.js
 
       - uses: actions/upload-artifact@v7
         with:

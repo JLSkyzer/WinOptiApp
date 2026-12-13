@@ -13,12 +13,22 @@
     productivite: { label: 'Productivite', desc: 'Alt+Tab, Snap Assist et barre des taches multi-ecrans.' }
   };
   const CATEGORY_ORDER = ['alimentation', 'reseau', 'affichage', 'jeux', 'demarrage', 'services', 'confidentialite', 'audio', 'peripheriques', 'latence', 'productivite'];
+  const EFFECTS = {
+    restart: { badge: 'Redémarrage requis', css: 'badge-restart', todo: 'Redémarre le PC pour que ces réglages prennent effet' },
+    logoff: { badge: 'Reconnexion Windows requise', css: 'badge-restart', todo: 'Déconnecte-toi de Windows puis reconnecte-toi pour' },
+    explorer: { badge: 'Redémarrage Explorateur requis', css: 'badge-restart', todo: 'Redémarre l\'Explorateur Windows pour' },
+    none: { badge: 'Sans redémarrage', css: 'badge-live', todo: '' }
+  };
   const RISK_LABEL = { basique: 'Basique', intermediaire: 'Intermediaire', avance: 'Avance' };
 
   const state = {
     catalog: [],
     statesById: {},
     statesLoaded: false,
+    // Etat avant la premiere modification de la session, pour savoir ce qui attend un redemarrage.
+    sessionChanges: {},
+    restorePointDone: false,
+    creatingRestorePoint: false,
     pending: {},
     guideSteps: [],
     currentPage: 'dashboard',
@@ -219,6 +229,7 @@
       card.addEventListener('click', () => { state.currentPage = cat; state.pending = {}; renderSidebar(); renderPage(); });
       grid.appendChild(card);
     });
+    renderRestartReminder();
     contentEl.appendChild(grid);
   }
 
@@ -283,11 +294,17 @@
         explorerBtn.disabled = false;
         if (!r.ok) { toast('Echec: ' + r.error, false); return; }
         toast('Explorateur redemarre.', true);
+        Object.keys(state.sessionChanges).forEach((id) => {
+          if (effectKind(catalogEntry(id)) === 'explorer') delete state.sessionChanges[id];
+        });
+        renderPage();
       });
       actions.appendChild(explorerBtn);
     }
 
     contentEl.appendChild(actions);
+    renderRestoreAdvice();
+    renderRestartReminder();
 
     toggleEntriesForCategory(cat).forEach((entry) => {
       if (entry.guardRequiresDeviceClass) {
@@ -324,18 +341,11 @@
     riskBadge.className = 'badge badge-' + entry.risk;
     riskBadge.textContent = RISK_LABEL[entry.risk] || entry.risk;
     row.appendChild(riskBadge);
-    if (entry.requiresRestart) {
-      const rb = document.createElement('span');
-      rb.className = 'badge badge-restart';
-      rb.textContent = 'Redemarrage requis';
-      row.appendChild(rb);
-    }
-    if (entry.requiresExplorerRestart) {
-      const eb = document.createElement('span');
-      eb.className = 'badge badge-restart';
-      eb.textContent = 'Redemarrage Explorateur requis';
-      row.appendChild(eb);
-    }
+    const effect = EFFECTS[effectKind(entry)];
+    const effectBadge = document.createElement('span');
+    effectBadge.className = 'badge ' + effect.css;
+    effectBadge.textContent = effect.badge;
+    row.appendChild(effectBadge);
     main.appendChild(row);
     const desc = document.createElement('div');
     desc.className = 'card-desc';
@@ -363,31 +373,100 @@
     if (!ids.length) return;
     // Fige avant toute attente : changer de page vide state.pending.
     const payload = ids.map((id) => ({ id, enabled: state.pending[id] }));
-    setBusy('Point de restauration...');
+    setBusy('Application...');
     try {
-      if (!(await ensureRestorePoint())) return;
-      setBusy('Application...');
       const res = await window.api.callEngine('Apply', payload);
       if (!res.ok) { toast('Echec de l\'application: ' + res.error, false); return; }
+      const results = res.data.results || [];
       let okCount = 0;
-      (res.data || []).forEach((r) => {
+      results.forEach((r) => {
         if (r.ok) okCount++; else toast(`${labelOf(r.id)} : ${r.error}`, false);
         delete state.pending[r.id];
       });
+      mergeReport(res.data);
       if (okCount) toast(`${okCount} tweak(s) applique(s).`, true);
-      await refreshStates();
     } finally {
       setBusy(null);
     }
   }
 
-  // Cree un point de restauration avant de modifier quoi que ce soit. Si c'est impossible,
-  // l'utilisateur decide explicitement s'il continue sans filet.
-  async function ensureRestorePoint() {
-    toast('Verification du point de restauration (peut prendre une minute)...', true);
-    const res = await window.api.callEngine('CreateRestorePoint', { description: 'WinOptiApp - avant modifications' });
-    if (res.ok) { toast(restorePointMessage(res.data), true); return true; }
-    return confirm(`Impossible de creer un point de restauration :\n${res.error}\n\nAppliquer quand meme, sans ce filet de securite ?`);
+  // Met a jour uniquement les reglages que le moteur vient de modifier (et ceux qui en dependent).
+  function mergeReport(report) {
+    const changedIds = (report.results || []).filter((r) => r.ok).map((r) => r.id);
+    changedIds.forEach((id) => {
+      if (!(id in state.sessionChanges) && state.statesById[id]) state.sessionChanges[id] = state.statesById[id].state;
+    });
+    (report.states || []).forEach((s) => { state.statesById[s.id] = s; });
+    changedIds.forEach((id) => {
+      // Revenu a l'etat de depart : il n'y a plus rien a faire prendre en compte.
+      if (state.statesById[id] && state.statesById[id].state === state.sessionChanges[id]) delete state.sessionChanges[id];
+    });
+  }
+
+  function catalogEntry(id) {
+    return state.catalog.find((x) => x.id === id);
+  }
+
+  // Quand le changement prend effet, du plus contraignant au moins contraignant.
+  function effectKind(entry) {
+    if (!entry) return 'none';
+    if (entry.requiresRestart) return 'restart';
+    if (entry.requiresLogoff) return 'logoff';
+    if (entry.requiresExplorerRestart) return 'explorer';
+    return 'none';
+  }
+
+  function renderRestartReminder() {
+    const ids = Object.keys(state.sessionChanges);
+    const lines = ['restart', 'logoff', 'explorer'].map((kind) => {
+      const labels = ids.filter((id) => effectKind(catalogEntry(id)) === kind).map(labelOf);
+      return labels.length ? `${EFFECTS[kind].todo} : ${labels.join(', ')}.` : null;
+    }).filter(Boolean);
+    if (!lines.length) return;
+    const box = document.createElement('div');
+    box.className = 'notice notice-restart';
+    lines.forEach((text) => {
+      const line = document.createElement('div');
+      line.textContent = text;
+      box.appendChild(line);
+    });
+    contentEl.appendChild(box);
+  }
+
+  // Conseil, jamais une obligation : affiche quand un reglage avance va etre active.
+  function renderRestoreAdvice() {
+    if (state.restorePointDone) return;
+    const advanced = Object.keys(state.pending).some((id) => {
+      const e = catalogEntry(id);
+      return state.pending[id] === true && e && e.risk === 'avance';
+    });
+    if (!advanced) return;
+    const box = document.createElement('div');
+    box.className = 'notice';
+    const text = document.createElement('span');
+    text.textContent = 'Réglage avancé sélectionné : un point de restauration est conseillé, pas obligatoire.';
+    box.appendChild(text);
+    const btn = document.createElement('button');
+    btn.className = 'btn';
+    btn.textContent = state.creatingRestorePoint ? 'Création en cours...' : 'Créer un point de restauration';
+    btn.disabled = state.creatingRestorePoint || !!state.busy;
+    btn.addEventListener('click', () => createRestorePoint('WinOptiApp - avant modifications'));
+    box.appendChild(btn);
+    contentEl.appendChild(box);
+  }
+
+  async function createRestorePoint(description) {
+    state.creatingRestorePoint = true;
+    renderPage();
+    const res = await window.api.callEngine('CreateRestorePoint', { description });
+    state.creatingRestorePoint = false;
+    if (res.ok) {
+      state.restorePointDone = true;
+      toast(restorePointMessage(res.data), true);
+    } else {
+      toast('Impossible de creer un point de restauration : ' + res.error, false);
+    }
+    renderPage();
   }
 
   function restorePointMessage(data) {
@@ -422,11 +501,11 @@
     try {
       const res = await window.api.callEngine('RevertCategory', { category: cat });
       if (!res.ok) { toast('Echec de l\'annulation: ' + res.error, false); return; }
-      const results = res.data || [];
+      const results = res.data.results || [];
+      mergeReport(res.data);
       results.filter((r) => !r.ok).forEach((r) => toast(`${labelOf(r.id)} : ${r.error}`, false));
       const okCount = results.filter((r) => r.ok).length;
       if (okCount) toast(`${okCount} reglage(s) remis dans leur etat d'origine.`, true);
-      await refreshStates();
     } finally {
       setBusy(null);
     }
@@ -886,7 +965,7 @@
   }
 
   async function renderRestorePage() {
-    header('Points de restauration', 'Filet de securite ultime : l\'app en cree un avant chaque "Appliquer", sauf s\'il en existe deja un de moins de 24 h. La restauration effective se fait via l\'outil Windows natif.');
+    header('Points de restauration', 'Filet de sécurité de Windows. L\'app n\'en impose aucun : crées-en un avant des réglages avancés. La restauration se fait avec l\'outil Windows.');
 
     const actions = document.createElement('div');
     actions.className = 'page-actions';
@@ -900,6 +979,7 @@
       const res = await window.api.callEngine('CreateRestorePoint', { description: 'WinOptiApp - manuel' });
       createBtn.disabled = false;
       if (!res.ok) { toast('Echec: ' + res.error, false); return; }
+      state.restorePointDone = true;
       toast(restorePointMessage(res.data), true);
       loadPoints();
     });

@@ -1559,22 +1559,55 @@ function Invoke-RestartExplorer {
 # Etat global / application / annulation
 # ============================================================
 
+function Get-EntryState {
+    param($Entry, [hashtable]$Originals)
+    $state = Get-ToggleState -Entry $Entry
+    $guardOk = $true
+    if ($Entry.guardNoDeviceClass) {
+        $guardOk = -not (Test-DeviceClassPresent -ClassName $Entry.guardNoDeviceClass)
+    }
+    if ($Entry.guardRequiresDeviceClass) {
+        $guardOk = $guardOk -and (Test-DeviceClassPresent -ClassName $Entry.guardRequiresDeviceClass)
+    }
+    return [PSCustomObject]@{ id = $Entry.id; state = $state; guardOk = $guardOk; changed = $Originals.ContainsKey($Entry.id) }
+}
+
 function Invoke-GetAllStates {
     $result = @()
     $originals = Get-Originals
     foreach ($entry in $Script:Catalog) {
         if (-not $entry.kind) { continue }
-        $state = Get-ToggleState -Entry $entry
-        $guardOk = $true
-        if ($entry.guardNoDeviceClass) {
-            $guardOk = -not (Test-DeviceClassPresent -ClassName $entry.guardNoDeviceClass)
-        }
-        if ($entry.guardRequiresDeviceClass) {
-            $guardOk = $guardOk -and (Test-DeviceClassPresent -ClassName $entry.guardRequiresDeviceClass)
-        }
-        $result += [PSCustomObject]@{ id = $entry.id; state = $state; guardOk = $guardOk; changed = $originals.ContainsKey($entry.id) }
+        $result += Get-EntryState -Entry $entry -Originals $originals
     }
     return ,$result
+}
+
+# Etats a relire apres une modification : les tweaks modifies et ceux qui en dependent (les
+# plans d'alimentation et leurs reglages, les fournisseurs DNS). Evite de tout relire.
+function Get-AffectedStates {
+    param([string[]]$Ids)
+    $power = @($Script:PowerPlanHandlers) + @($Script:PowerSettingHandlers.Keys)
+    $touched = @($Script:Catalog | Where-Object { $_.kind -and $Ids -contains $_.id })
+    $touchesPower = @($touched | Where-Object { $power -contains $_.handler }).Count -gt 0
+    $touchesDns = @($touched | Where-Object { $Script:DnsHandlers -contains $_.handler }).Count -gt 0
+    $originals = Get-Originals
+    $result = @()
+    foreach ($entry in $Script:Catalog) {
+        if (-not $entry.kind) { continue }
+        if (($Ids -contains $entry.id) -or ($touchesPower -and $power -contains $entry.handler) -or ($touchesDns -and $Script:DnsHandlers -contains $entry.handler)) {
+            $result += Get-EntryState -Entry $entry -Originals $originals
+        }
+    }
+    return ,$result
+}
+
+# Resultat d'une modification, accompagne des nouveaux etats.
+function New-ChangeReport {
+    param($Results)
+    $list = @($Results)
+    $states = @()
+    if ($list.Count) { $states = Get-AffectedStates -Ids @($list | ForEach-Object { $_.id }) }
+    return [PSCustomObject]@{ results = $list; states = @($states) }
 }
 
 function Invoke-Apply {
@@ -1647,34 +1680,65 @@ function Invoke-RevertCategory {
 # Charge par un test (". .\Engine.ps1 -Action Test") : on s'arrete apres les fonctions.
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-try {
-    $data = switch ($Action) {
-        'GetAllStates' { Invoke-GetAllStates }
-        'Apply' { Invoke-Apply -Payload $Script:Payload }
-        'RevertCategory' { Invoke-RevertCategory -Payload $Script:Payload }
-        'ListStartupApps' { Invoke-ListStartupApps }
-        'SetStartupApp' { Invoke-SetStartupApp -Payload $Script:Payload; $null }
-        'ListBloatApps' { Invoke-ListBloatApps }
-        'SetBloatApp' { Invoke-SetBloatApp -Payload $Script:Payload; $null }
-        'ListGpuPrefApps' { Invoke-ListGpuPrefApps }
-        'AddGpuPrefApp' { Invoke-AddGpuPrefApp -Payload $Script:Payload; $null }
-        'RemoveGpuPrefApp' { Invoke-RemoveGpuPrefApp -Payload $Script:Payload; $null }
-        'ListFullscreenOptApps' { Invoke-ListFullscreenOptApps }
-        'AddFullscreenOptApp' { Invoke-AddFullscreenOptApp -Payload $Script:Payload; $null }
-        'RemoveFullscreenOptApp' { Invoke-RemoveFullscreenOptApp -Payload $Script:Payload; $null }
-        'ListAudioDevices' { Invoke-ListAudioDevices }
-        'SetAudioDeviceEffects' { Invoke-SetAudioDeviceEffects -Payload $Script:Payload; $null }
-        'CreateRestorePoint' { Invoke-CreateRestorePoint -Payload $Script:Payload }
-        'ListRestorePoints' { Invoke-ListRestorePoints }
-        'MeasureTimer' { Invoke-MeasureTimer -Payload $Script:Payload }
-        'GetEnvironmentInfo' { [PSCustomObject]@{ isAdmin = (Test-IsElevated) } }
-        'RestartExplorer' { Invoke-RestartExplorer; $null }
-        default { throw "Action inconnue: $Action" }
+function Invoke-EngineAction {
+    param([string]$Action)
+    try {
+        $data = switch ($Action) {
+            'GetAllStates' { Invoke-GetAllStates }
+            'Apply' { New-ChangeReport (Invoke-Apply -Payload $Script:Payload) }
+            'RevertCategory' { New-ChangeReport (Invoke-RevertCategory -Payload $Script:Payload) }
+            'ListStartupApps' { Invoke-ListStartupApps }
+            'SetStartupApp' { Invoke-SetStartupApp -Payload $Script:Payload; $null }
+            'ListBloatApps' { Invoke-ListBloatApps }
+            'SetBloatApp' { Invoke-SetBloatApp -Payload $Script:Payload; $null }
+            'ListGpuPrefApps' { Invoke-ListGpuPrefApps }
+            'AddGpuPrefApp' { Invoke-AddGpuPrefApp -Payload $Script:Payload; $null }
+            'RemoveGpuPrefApp' { Invoke-RemoveGpuPrefApp -Payload $Script:Payload; $null }
+            'ListFullscreenOptApps' { Invoke-ListFullscreenOptApps }
+            'AddFullscreenOptApp' { Invoke-AddFullscreenOptApp -Payload $Script:Payload; $null }
+            'RemoveFullscreenOptApp' { Invoke-RemoveFullscreenOptApp -Payload $Script:Payload; $null }
+            'ListAudioDevices' { Invoke-ListAudioDevices }
+            'SetAudioDeviceEffects' { Invoke-SetAudioDeviceEffects -Payload $Script:Payload; $null }
+            'CreateRestorePoint' { Invoke-CreateRestorePoint -Payload $Script:Payload }
+            'ListRestorePoints' { Invoke-ListRestorePoints }
+            'MeasureTimer' { Invoke-MeasureTimer -Payload $Script:Payload }
+            'GetEnvironmentInfo' { [PSCustomObject]@{ isAdmin = (Test-IsElevated) } }
+            'RestartExplorer' { Invoke-RestartExplorer; $null }
+            default { throw "Action inconnue: $Action" }
+        }
+        return New-EngineResult -Ok $true -Data $data
+    } catch {
+        Write-EngineLog "Erreur action '$Action': $($_.Exception.Message)" 'ERREUR'
+        return New-EngineResult -Ok $false -ErrorMessage $_.Exception.Message
     }
-    $result = New-EngineResult -Ok $true -Data $data
-} catch {
-    Write-EngineLog "Erreur action '$Action': $($_.Exception.Message)" 'ERREUR'
-    $result = New-EngineResult -Ok $false -ErrorMessage $_.Exception.Message
 }
 
-$result | ConvertTo-Json -Depth 10 -Compress
+# Mode serveur (utilise par l'application) : le processus reste ouvert et traite une requete
+# JSON par ligne. Relancer PowerShell et ses modules a chaque clic coutait plusieurs secondes.
+if ($Action -eq 'Serve') {
+    $ProgressPreference = 'SilentlyContinue'
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
+    $writer = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
+    $writer.AutoFlush = $true
+    while ($null -ne ($line = $reader.ReadLine())) {
+        if (-not $line.Trim()) { continue }
+        $id = 0
+        try {
+            $request = $line | ConvertFrom-Json
+            $id = $request.id
+            $Script:Payload = $request.payload
+            # Les listes mises en cache peuvent avoir change depuis la requete precedente.
+            $Script:PresentDevices = $null
+            $Script:PhysicalAdapters = $null
+            $json = Invoke-EngineAction $request.action | ConvertTo-Json -Depth 10 -Compress
+        } catch {
+            $json = New-EngineResult -Ok $false -ErrorMessage $_.Exception.Message | ConvertTo-Json -Compress
+        }
+        # Le prefixe distingue la reponse de tout autre texte ecrit par une commande.
+        $writer.WriteLine("@@WOA@@$id $json")
+    }
+    return
+}
+
+Invoke-EngineAction $Action | ConvertTo-Json -Depth 10 -Compress

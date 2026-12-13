@@ -1,46 +1,13 @@
 const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const os = require('os');
-const crypto = require('crypto');
-const { execFile } = require('child_process');
+const { createEngineClient } = require('./engine-client');
 
 const ENGINE_PATH = path.join(__dirname, 'engine', 'Engine.ps1').replace('app.asar', 'app.asar.unpacked');
 const CATALOG_PATH = path.join(__dirname, 'data', 'tweaks-catalog.json');
 const GUIDE_STEPS_PATH = path.join(__dirname, 'data', 'guide-steps.json');
 
-// Lance Engine.ps1 avec une action nommee. Le payload (si present) est ecrit dans un fichier
-// temporaire pour eviter tout probleme d'echappement de guillemets/espaces en ligne de commande.
-function runEngine(action, payload) {
-  return new Promise((resolve) => {
-    let payloadPath = null;
-    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ENGINE_PATH, '-Action', action];
-
-    if (payload !== undefined) {
-      payloadPath = path.join(os.tmpdir(), `winoptiapp-${crypto.randomUUID()}.json`);
-      fs.writeFileSync(payloadPath, JSON.stringify(payload), 'utf8');
-      args.push('-PayloadPath', payloadPath);
-    }
-
-    execFile('powershell.exe', args, { windowsHide: true, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (payloadPath) {
-        fs.unlink(payloadPath, () => {});
-      }
-      if (error) {
-        resolve({ ok: false, error: (stderr || error.message || '').toString().trim() });
-        return;
-      }
-      try {
-        const trimmed = stdout.trim();
-        const jsonStart = trimmed.indexOf('{');
-        const jsonText = jsonStart >= 0 ? trimmed.slice(jsonStart) : trimmed;
-        resolve(JSON.parse(jsonText));
-      } catch (e) {
-        resolve({ ok: false, error: `Reponse moteur illisible.\nSTDOUT: ${stdout}\nSTDERR: ${stderr}` });
-      }
-    });
-  });
-}
+const engine = createEngineClient(ENGINE_PATH);
 
 function createWindow() {
   const win = new BrowserWindow({
@@ -82,8 +49,10 @@ ipcMain.handle('data:getGuideSteps', async () => {
 
 // --- IPC : moteur PowerShell (tout ce qui touche reellement au systeme) ---
 ipcMain.handle('engine:call', async (_event, action, payload) => {
-  return runEngine(action, payload);
+  return engine.call(action, payload);
 });
+
+app.on('will-quit', () => engine.stop());
 
 // --- IPC : utilitaires ---
 ipcMain.handle('shell:openExternalSettings', async (_event, uri) => {

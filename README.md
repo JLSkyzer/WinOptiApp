@@ -12,10 +12,11 @@ Télécharger `WinOptiApp-Portable.exe` depuis les
 [releases](https://github.com/JLSkyzer/WinOptiApp/releases). L'exécutable demande les droits
 administrateur. Il n'est pas signé : Windows SmartScreen peut afficher un avertissement.
 
-L'application modifie des réglages système. Avant d'appliquer des changements, elle tente de
-créer un point de restauration Windows, et le bouton « Annuler les changements de l'app » remet
-les réglages qu'elle a modifiés dans leur état précédent. Cette annulation ne couvre pas les
-listes spéciales (applications au démarrage, désinstallation, préférence GPU, plein écran, audio).
+L'application modifie des réglages système. Le bouton « Annuler les changements de l'app » remet
+les réglages qu'elle a modifiés dans leur état précédent ; il ne couvre pas les listes spéciales
+(applications au démarrage, désinstallation, préférence GPU, plein écran, audio). Un point de
+restauration Windows est conseillé avant les réglages « avancés », sans être imposé. Chaque
+réglage indique s'il demande un redémarrage, une reconnexion ou rien.
 
 ## Développer
 
